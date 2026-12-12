@@ -8,7 +8,7 @@ export async function GET(
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
-  const match = getMatchById(id);
+  const match = await getMatchById(id);
   if (!match) {
     return NextResponse.json({ error: 'Match not found.' }, { status: 404 });
   }
@@ -45,7 +45,7 @@ export async function PATCH(
     );
   }
 
-  const updated = updateMatchDetails(id, body);
+  const updated = await updateMatchDetails(id, body);
   if (!updated) {
     return NextResponse.json({ error: 'Match not found.' }, { status: 404 });
   }
@@ -62,6 +62,6 @@ export async function DELETE(
   }
 
   const { id } = await context.params;
-  deleteMatch(id);
+  await deleteMatch(id);
   return NextResponse.json({ deleted: true });
 }

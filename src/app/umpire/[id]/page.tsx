@@ -10,8 +10,11 @@ export default async function UmpireMatchPage({
 }: {
   params: Promise<{ id: string }>;
 }) {
-  const [{ id }, allowed] = await Promise.all([params, canScoreMatch()]);
-  const match = getMatchById(id);
+  const { id } = await params;
+  const [allowed, match] = await Promise.all([
+    canScoreMatch(),
+    getMatchById(id),
+  ]);
   if (!match) notFound();
 
   return <UmpireScorerClient initialCanScore={allowed} initialMatch={match} />;

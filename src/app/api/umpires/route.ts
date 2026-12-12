@@ -21,7 +21,7 @@ export async function POST(req: Request) {
   }
 
   const tournamentId =
-    body.tournamentId ?? getTournamentOverview().tournament?.id;
+    body.tournamentId ?? (await getTournamentOverview()).tournament?.id;
   if (!tournamentId) {
     return NextResponse.json(
       { error: 'Create a tournament first.' },
@@ -30,7 +30,7 @@ export async function POST(req: Request) {
   }
 
   try {
-    const umpire = addUmpire(tournamentId, body.name, body.accessCode);
+    const umpire = await addUmpire(tournamentId, body.name, body.accessCode);
     return NextResponse.json({ umpire }, { status: 201 });
   } catch (err) {
     return NextResponse.json(

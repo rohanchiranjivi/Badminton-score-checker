@@ -5,8 +5,10 @@ import { UmpireHubClient } from '@/components/UmpireHubClient';
 export const dynamic = 'force-dynamic';
 
 export default async function UmpirePage() {
-  const session = await getUmpireSession();
-  const overview = getTournamentOverview();
+  const [session, overview] = await Promise.all([
+    getUmpireSession(),
+    getTournamentOverview(),
+  ]);
 
   return (
     <UmpireHubClient

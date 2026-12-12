@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
+import { attachDatabasePool } from '@vercel/functions';
+import { Pool } from 'pg';
 import {
   createInitialScoringState,
   type CompletedGame,
@@ -55,69 +57,133 @@ export interface MatchRecord {
   updatedAt: string;
 }
 
+type SqlParam = string | number | null;
+
+interface DbDriver {
+  all<T>(sql: string, params?: SqlParam[]): Promise<T[]>;
+  get<T>(sql: string, params?: SqlParam[]): Promise<T | undefined>;
+  run(sql: string, params?: SqlParam[]): Promise<void>;
+}
+
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS tournaments (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    venue TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS players (
+    id TEXT PRIMARY KEY,
+    tournament_id TEXT NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    club TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS umpires (
+    id TEXT PRIMARY KEY,
+    tournament_id TEXT NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    access_code TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS matches (
+    id TEXT PRIMARY KEY,
+    tournament_id TEXT NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+    player_a_id TEXT NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+    player_b_id TEXT NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+    umpire_id TEXT REFERENCES umpires(id) ON DELETE SET NULL,
+    court TEXT NOT NULL DEFAULT 'Court 1',
+    status TEXT NOT NULL DEFAULT 'UPCOMING',
+    score_a INTEGER NOT NULL DEFAULT 0,
+    score_b INTEGER NOT NULL DEFAULT 0,
+    games_won_a INTEGER NOT NULL DEFAULT 0,
+    games_won_b INTEGER NOT NULL DEFAULT 0,
+    games_json TEXT NOT NULL DEFAULT '[]',
+    history_json TEXT NOT NULL DEFAULT '[]',
+    winner_side TEXT,
+    updated_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+];
+
 const globalForDb = globalThis as unknown as {
   sbSqlite: DatabaseSync | undefined;
+  sbPgPool: Pool | undefined;
+  sbPgUrl: string | undefined;
+  sbPgInitPromise: Promise<void> | undefined;
 };
 
-function getDb(): DatabaseSync {
+function getPostgresUrl(): string | null {
+  const url =
+    process.env.DATABASE_URL_POOLED ??
+    process.env.POSTGRES_URL ??
+    process.env.DATABASE_URL;
+  return url && url.trim() ? url.trim() : null;
+}
+
+function toPgParamsSql(sql: string): string {
+  let idx = 0;
+  return sql.replace(/\?/g, () => `$${++idx}`);
+}
+
+async function getPgPool(connectionString: string): Promise<Pool> {
+  if (!globalForDb.sbPgPool || globalForDb.sbPgUrl !== connectionString) {
+    const pool = new Pool({
+      connectionString,
+      max: 5,
+      idleTimeoutMillis: 10000,
+    });
+    attachDatabasePool(pool);
+    globalForDb.sbPgPool = pool;
+    globalForDb.sbPgUrl = connectionString;
+    globalForDb.sbPgInitPromise = undefined;
+  }
+
+  if (!globalForDb.sbPgInitPromise) {
+    const pool = globalForDb.sbPgPool;
+    globalForDb.sbPgInitPromise = (async () => {
+      for (const stmt of SCHEMA_STATEMENTS) {
+        try {
+          await pool.query(stmt);
+        } catch (err) {
+          const code = (err as { code?: string } | null)?.code;
+          // Concurrent cold starts can race on CREATE TABLE IF NOT EXISTS type creation
+          if (code !== '23505' && code !== '42P07') {
+            throw err;
+          }
+        }
+      }
+    })().catch((err) => {
+      globalForDb.sbPgInitPromise = undefined;
+      throw err;
+    });
+  }
+
+  await globalForDb.sbPgInitPromise;
+  return globalForDb.sbPgPool;
+}
+
+async function getSqliteDb(): Promise<DatabaseSync> {
   if (globalForDb.sbSqlite) return globalForDb.sbSqlite;
 
+  const { DatabaseSync: SqliteDatabase } = await import(
+    /*turbopackIgnore: true*/ 'node:sqlite'
+  );
   const dbPath = path.resolve(
     /*turbopackIgnore: true*/ process.cwd(),
     process.env.DATABASE_PATH ?? './data/tournament.db'
   );
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 
-  const db = new DatabaseSync(dbPath);
+  const db = new SqliteDatabase(dbPath);
   db.exec(`
     PRAGMA busy_timeout = 5000;
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
-
-    CREATE TABLE IF NOT EXISTS tournaments (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      venue TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS players (
-      id TEXT PRIMARY KEY,
-      tournament_id TEXT NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
-      name TEXT NOT NULL,
-      club TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS umpires (
-      id TEXT PRIMARY KEY,
-      tournament_id TEXT NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
-      name TEXT NOT NULL,
-      access_code TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS matches (
-      id TEXT PRIMARY KEY,
-      tournament_id TEXT NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
-      player_a_id TEXT NOT NULL REFERENCES players(id) ON DELETE CASCADE,
-      player_b_id TEXT NOT NULL REFERENCES players(id) ON DELETE CASCADE,
-      umpire_id TEXT REFERENCES umpires(id) ON DELETE SET NULL,
-      court TEXT NOT NULL DEFAULT 'Court 1',
-      status TEXT NOT NULL DEFAULT 'UPCOMING',
-      score_a INTEGER NOT NULL DEFAULT 0,
-      score_b INTEGER NOT NULL DEFAULT 0,
-      games_won_a INTEGER NOT NULL DEFAULT 0,
-      games_won_b INTEGER NOT NULL DEFAULT 0,
-      games_json TEXT NOT NULL DEFAULT '[]',
-      history_json TEXT NOT NULL DEFAULT '[]',
-      winner_side TEXT,
-      updated_at TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
+    ${SCHEMA_STATEMENTS.join(';\n    ')};
   `);
 
-  // Safe migration if database file existed before umpire_id / access_code were added
+  // Safe migration if local SQLite file existed before access_code / umpire_id were added
   const umpCols = db.prepare('PRAGMA table_info(umpires)').all() as Array<{
     name: string;
   }>;
@@ -136,6 +202,45 @@ function getDb(): DatabaseSync {
 
   globalForDb.sbSqlite = db;
   return db;
+}
+
+async function getDriver(): Promise<DbDriver> {
+  const pgUrl = getPostgresUrl();
+  if (pgUrl) {
+    const pool = await getPgPool(pgUrl);
+    return {
+      async all<T>(sql: string, params: SqlParam[] = []): Promise<T[]> {
+        const res = await pool.query(toPgParamsSql(sql), params);
+        return res.rows as T[];
+      },
+      async get<T>(sql: string, params: SqlParam[] = []): Promise<T | undefined> {
+        const res = await pool.query(toPgParamsSql(sql), params);
+        return res.rows[0] as T | undefined;
+      },
+      async run(sql: string, params: SqlParam[] = []): Promise<void> {
+        await pool.query(toPgParamsSql(sql), params);
+      },
+    };
+  }
+
+  if (process.env.VERCEL) {
+    throw new Error(
+      'Database not configured on Vercel: connect a Postgres database (Neon, Prisma Postgres, or Supabase) in Vercel Storage to set DATABASE_URL or POSTGRES_URL.'
+    );
+  }
+
+  const db = await getSqliteDb();
+  return {
+    async all<T>(sql: string, params: SqlParam[] = []): Promise<T[]> {
+      return db.prepare(sql).all(...params) as unknown as T[];
+    },
+    async get<T>(sql: string, params: SqlParam[] = []): Promise<T | undefined> {
+      return db.prepare(sql).get(...params) as unknown as T | undefined;
+    },
+    async run(sql: string, params: SqlParam[] = []): Promise<void> {
+      db.prepare(sql).run(...params);
+    },
+  };
 }
 
 interface RawMatchRow {
@@ -177,10 +282,10 @@ function mapMatchRow(r: RawMatchRow): MatchRecord {
     umpireName: r.umpire_name ?? null,
     court: r.court,
     status: r.status as MatchStatus,
-    scoreA: r.score_a,
-    scoreB: r.score_b,
-    gamesWonA: r.games_won_a,
-    gamesWonB: r.games_won_b,
+    scoreA: Number(r.score_a),
+    scoreB: Number(r.score_b),
+    gamesWonA: Number(r.games_won_a),
+    gamesWonB: Number(r.games_won_b),
     games: JSON.parse(r.games_json) as CompletedGame[],
     history: JSON.parse(r.history_json) as ScoringState['history'],
     winnerSide,
@@ -194,53 +299,34 @@ function mapMatchRow(r: RawMatchRow): MatchRecord {
   };
 }
 
-export function getTournamentOverview(): {
+export async function getTournamentOverview(): Promise<{
   tournament: TournamentRecord | null;
   players: PlayerRecord[];
   umpires: UmpireRecord[];
   matches: MatchRecord[];
-} {
-  const db = getDb();
-  const tRow = db
-    .prepare(
-      'SELECT id, name, venue, created_at FROM tournaments ORDER BY created_at DESC LIMIT 1'
-    )
-    .get() as
-    | { id: string; name: string; venue: string; created_at: string }
-    | undefined;
+}> {
+  const db = await getDriver();
+  const tRow = await db.get<{
+    id: string;
+    name: string;
+    venue: string;
+    created_at: string;
+  }>('SELECT id, name, venue, created_at FROM tournaments ORDER BY created_at DESC LIMIT 1');
 
   if (!tRow) {
     return { tournament: null, players: [], umpires: [], matches: [] };
   }
 
-  const rawPlayers = db
-    .prepare(
-      'SELECT id, tournament_id AS tournamentId, name, club FROM players WHERE tournament_id = ? ORDER BY name ASC'
-    )
-    .all(tRow.id) as unknown as PlayerRecord[];
-
-  const players: PlayerRecord[] = rawPlayers.map((p) => ({
-    id: p.id,
-    tournamentId: p.tournamentId,
-    name: p.name,
-    club: p.club,
-  }));
-
-  const rawUmpires = db
-    .prepare(
-      'SELECT id, tournament_id AS tournamentId, name, access_code AS accessCode FROM umpires WHERE tournament_id = ? ORDER BY name ASC'
-    )
-    .all(tRow.id) as unknown as UmpireRecord[];
-
-  const umpires: UmpireRecord[] = rawUmpires.map((u) => ({
-    id: u.id,
-    tournamentId: u.tournamentId,
-    name: u.name,
-    accessCode: u.accessCode,
-  }));
-
-  const matchRows = db
-    .prepare(
+  const [rawPlayers, rawUmpires, matchRows] = await Promise.all([
+    db.all<PlayerRecord>(
+      'SELECT id, tournament_id AS "tournamentId", name, club FROM players WHERE tournament_id = ? ORDER BY name ASC',
+      [tRow.id]
+    ),
+    db.all<UmpireRecord>(
+      'SELECT id, tournament_id AS "tournamentId", name, access_code AS "accessCode" FROM umpires WHERE tournament_id = ? ORDER BY name ASC',
+      [tRow.id]
+    ),
+    db.all<RawMatchRow>(
       `
       SELECT
         m.*,
@@ -258,9 +344,10 @@ export function getTournamentOverview(): {
         CASE m.status WHEN 'LIVE' THEN 0 WHEN 'UPCOMING' THEN 1 ELSE 2 END,
         m.court ASC,
         m.created_at ASC
-    `
-    )
-    .all(tRow.id) as unknown as RawMatchRow[];
+    `,
+      [tRow.id]
+    ),
+  ]);
 
   return {
     tournament: {
@@ -269,129 +356,157 @@ export function getTournamentOverview(): {
       venue: tRow.venue,
       createdAt: tRow.created_at,
     },
-    players,
-    umpires,
+    players: rawPlayers.map((p) => ({
+      id: p.id,
+      tournamentId: p.tournamentId,
+      name: p.name,
+      club: p.club,
+    })),
+    umpires: rawUmpires.map((u) => ({
+      id: u.id,
+      tournamentId: u.tournamentId,
+      name: u.name,
+      accessCode: u.accessCode,
+    })),
     matches: matchRows.map(mapMatchRow),
   };
 }
 
-export function createTournament(name: string, venue: string): TournamentRecord {
-  const db = getDb();
+export async function createTournament(
+  name: string,
+  venue: string
+): Promise<TournamentRecord> {
+  const db = await getDriver();
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
-  db.prepare(
-    'INSERT INTO tournaments (id, name, venue, created_at) VALUES (?, ?, ?, ?)'
-  ).run(id, name.trim(), venue.trim(), createdAt);
+  await db.run(
+    'INSERT INTO tournaments (id, name, venue, created_at) VALUES (?, ?, ?, ?)',
+    [id, name.trim(), venue.trim(), createdAt]
+  );
   return { id, name: name.trim(), venue: venue.trim(), createdAt };
 }
 
-export function addPlayer(
+export async function addPlayer(
   tournamentId: string,
   name: string,
   club: string
-): PlayerRecord {
-  const db = getDb();
+): Promise<PlayerRecord> {
+  const db = await getDriver();
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  db.prepare(
-    'INSERT INTO players (id, tournament_id, name, club, created_at) VALUES (?, ?, ?, ?, ?)'
-  ).run(id, tournamentId, name.trim(), club.trim(), now);
+  await db.run(
+    'INSERT INTO players (id, tournament_id, name, club, created_at) VALUES (?, ?, ?, ?, ?)',
+    [id, tournamentId, name.trim(), club.trim(), now]
+  );
   return { id, tournamentId, name: name.trim(), club: club.trim() };
 }
 
-export function updatePlayer(id: string, name: string, club: string) {
-  const db = getDb();
-  db.prepare('UPDATE players SET name = ?, club = ? WHERE id = ?').run(
+export async function updatePlayer(id: string, name: string, club: string) {
+  const db = await getDriver();
+  await db.run('UPDATE players SET name = ?, club = ? WHERE id = ?', [
     name.trim(),
     club.trim(),
-    id
-  );
+    id,
+  ]);
 }
 
-export function deletePlayer(id: string) {
-  const db = getDb();
-  db.prepare('DELETE FROM players WHERE id = ?').run(id);
+export async function deletePlayer(id: string) {
+  const db = await getDriver();
+  await db.run('DELETE FROM players WHERE id = ?', [id]);
 }
 
-function generateUniqueUmpireCode(db: DatabaseSync): string {
+async function generateUniqueUmpireCode(db: DbDriver): Promise<string> {
   for (let i = 0; i < 20; i++) {
     const candidate = `UMP-${Math.floor(1000 + Math.random() * 9000)}`;
-    const dup = db
-      .prepare('SELECT id FROM umpires WHERE UPPER(access_code) = UPPER(?)')
-      .get(candidate);
+    const dup = await db.get<{ id: string }>(
+      'SELECT id FROM umpires WHERE UPPER(access_code) = UPPER(?)',
+      [candidate]
+    );
     if (!dup) return candidate;
   }
   return `UMP-${Date.now().toString().slice(-4)}`;
 }
 
-export function addUmpire(
+export async function addUmpire(
   tournamentId: string,
   name: string,
   accessCode?: string
-): UmpireRecord {
-  const db = getDb();
-  const normalized = accessCode?.trim().toUpperCase() || generateUniqueUmpireCode(db);
-  const existing = db
-    .prepare('SELECT id FROM umpires WHERE UPPER(access_code) = UPPER(?)')
-    .get(normalized);
+): Promise<UmpireRecord> {
+  const db = await getDriver();
+  const normalized =
+    accessCode?.trim().toUpperCase() || (await generateUniqueUmpireCode(db));
+  const existing = await db.get<{ id: string }>(
+    'SELECT id FROM umpires WHERE UPPER(access_code) = UPPER(?)',
+    [normalized]
+  );
   if (existing) {
-    throw new Error(`Special code "${normalized}" is already assigned to another umpire.`);
+    throw new Error(
+      `Special code "${normalized}" is already assigned to another umpire.`
+    );
   }
 
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  db.prepare(
-    'INSERT INTO umpires (id, tournament_id, name, access_code, created_at) VALUES (?, ?, ?, ?, ?)'
-  ).run(id, tournamentId, name.trim(), normalized, now);
+  await db.run(
+    'INSERT INTO umpires (id, tournament_id, name, access_code, created_at) VALUES (?, ?, ?, ?, ?)',
+    [id, tournamentId, name.trim(), normalized, now]
+  );
   return { id, tournamentId, name: name.trim(), accessCode: normalized };
 }
 
-export function updateUmpire(id: string, name: string, accessCode?: string) {
-  const db = getDb();
-  const existingRow = db
-    .prepare('SELECT id, access_code FROM umpires WHERE id = ?')
-    .get(id) as { id: string; access_code: string } | undefined;
+export async function updateUmpire(
+  id: string,
+  name: string,
+  accessCode?: string
+) {
+  const db = await getDriver();
+  const existingRow = await db.get<{ id: string; access_code: string }>(
+    'SELECT id, access_code FROM umpires WHERE id = ?',
+    [id]
+  );
   if (!existingRow) return null;
 
   const nextCode =
     accessCode !== undefined && accessCode.trim()
       ? accessCode.trim().toUpperCase()
-      : existingRow.access_code || generateUniqueUmpireCode(db);
+      : existingRow.access_code || (await generateUniqueUmpireCode(db));
 
-  const dup = db
-    .prepare('SELECT id FROM umpires WHERE UPPER(access_code) = UPPER(?) AND id != ?')
-    .get(nextCode, id);
+  const dup = await db.get<{ id: string }>(
+    'SELECT id FROM umpires WHERE UPPER(access_code) = UPPER(?) AND id != ?',
+    [nextCode, id]
+  );
   if (dup) {
-    throw new Error(`Special code "${nextCode}" is already assigned to another umpire.`);
+    throw new Error(
+      `Special code "${nextCode}" is already assigned to another umpire.`
+    );
   }
 
-  db.prepare('UPDATE umpires SET name = ?, access_code = ? WHERE id = ?').run(
+  await db.run('UPDATE umpires SET name = ?, access_code = ? WHERE id = ?', [
     name.trim(),
     nextCode,
-    id
-  );
+    id,
+  ]);
   return { id, name: name.trim(), accessCode: nextCode };
 }
 
-export function findUmpireByNameAndCode(
+export async function findUmpireByNameAndCode(
   name: string,
   code: string
-): UmpireRecord | null {
-  const db = getDb();
+): Promise<UmpireRecord | null> {
+  const db = await getDriver();
   const cleanName = name.trim();
   const cleanCode = code.trim();
   if (!cleanName || !cleanCode) return null;
 
-  const row = db
-    .prepare(
-      `SELECT id, tournament_id AS tournamentId, name, access_code AS accessCode
-       FROM umpires
-       WHERE LOWER(TRIM(name)) = LOWER(?)
-         AND UPPER(TRIM(access_code)) = UPPER(?)
-         AND access_code != ''
-       LIMIT 1`
-    )
-    .get(cleanName, cleanCode) as unknown as UmpireRecord | undefined;
+  const row = await db.get<UmpireRecord>(
+    `SELECT id, tournament_id AS "tournamentId", name, access_code AS "accessCode"
+     FROM umpires
+     WHERE LOWER(TRIM(name)) = LOWER(?)
+       AND UPPER(TRIM(access_code)) = UPPER(?)
+       AND access_code != ''
+     LIMIT 1`,
+    [cleanName, cleanCode]
+  );
 
   if (!row) return null;
   return {
@@ -402,52 +517,53 @@ export function findUmpireByNameAndCode(
   };
 }
 
-export function deleteUmpire(id: string) {
-  const db = getDb();
-  db.prepare('DELETE FROM umpires WHERE id = ?').run(id);
+export async function deleteUmpire(id: string) {
+  const db = await getDriver();
+  await db.run('DELETE FROM umpires WHERE id = ?', [id]);
 }
 
-export function createMatch(params: {
+export async function createMatch(params: {
   tournamentId: string;
   playerAId: string;
   playerBId: string;
   umpireId?: string | null;
   court: string;
-}): string {
-  const db = getDb();
+}): Promise<string> {
+  const db = await getDriver();
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
   const init = createInitialScoringState();
-  db.prepare(
+  await db.run(
     `
     INSERT INTO matches (
       id, tournament_id, player_a_id, player_b_id, umpire_id, court, status,
       score_a, score_b, games_won_a, games_won_b, games_json, history_json,
       winner_side, updated_at, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `
-  ).run(
-    id,
-    params.tournamentId,
-    params.playerAId,
-    params.playerBId,
-    params.umpireId || null,
-    params.court.trim() || 'Court 1',
-    init.status,
-    init.scoreA,
-    init.scoreB,
-    init.gamesWonA,
-    init.gamesWonB,
-    JSON.stringify(init.games),
-    JSON.stringify(init.history),
-    null,
-    now,
-    now
+  `,
+    [
+      id,
+      params.tournamentId,
+      params.playerAId,
+      params.playerBId,
+      params.umpireId || null,
+      params.court.trim() || 'Court 1',
+      init.status,
+      init.scoreA,
+      init.scoreB,
+      init.gamesWonA,
+      init.gamesWonB,
+      JSON.stringify(init.games),
+      JSON.stringify(init.history),
+      null,
+      now,
+      now,
+    ]
   );
   return id;
 }
 
-export function updateMatchDetails(
+export async function updateMatchDetails(
   id: string,
   fields: {
     playerAId?: string;
@@ -457,40 +573,40 @@ export function updateMatchDetails(
     status?: MatchStatus;
   }
 ) {
-  const db = getDb();
-  const existing = getMatchById(id);
+  const db = await getDriver();
+  const existing = await getMatchById(id);
   if (!existing) return null;
 
   const now = new Date().toISOString();
   const nextUmpireId =
     fields.umpireId !== undefined ? fields.umpireId || null : existing.umpireId;
 
-  db.prepare(
+  await db.run(
     `UPDATE matches
      SET player_a_id = ?, player_b_id = ?, umpire_id = ?, court = ?, status = ?, updated_at = ?
-     WHERE id = ?`
-  ).run(
-    fields.playerAId ?? existing.playerAId,
-    fields.playerBId ?? existing.playerBId,
-    nextUmpireId,
-    fields.court?.trim() || existing.court,
-    fields.status ?? existing.status,
-    now,
-    id
+     WHERE id = ?`,
+    [
+      fields.playerAId ?? existing.playerAId,
+      fields.playerBId ?? existing.playerBId,
+      nextUmpireId,
+      fields.court?.trim() || existing.court,
+      fields.status ?? existing.status,
+      now,
+      id,
+    ]
   );
   return getMatchById(id);
 }
 
-export function deleteMatch(id: string) {
-  const db = getDb();
-  db.prepare('DELETE FROM matches WHERE id = ?').run(id);
+export async function deleteMatch(id: string) {
+  const db = await getDriver();
+  await db.run('DELETE FROM matches WHERE id = ?', [id]);
 }
 
-export function getMatchById(id: string): MatchRecord | null {
-  const db = getDb();
-  const row = db
-    .prepare(
-      `
+export async function getMatchById(id: string): Promise<MatchRecord | null> {
+  const db = await getDriver();
+  const row = await db.get<RawMatchRow>(
+    `
       SELECT
         m.*,
         pa.name AS player_a_name,
@@ -503,20 +619,20 @@ export function getMatchById(id: string): MatchRecord | null {
       JOIN players pb ON pb.id = m.player_b_id
       LEFT JOIN umpires u ON u.id = m.umpire_id
       WHERE m.id = ?
-    `
-    )
-    .get(id) as RawMatchRow | undefined;
+    `,
+    [id]
+  );
 
   return row ? mapMatchRow(row) : null;
 }
 
-export function saveMatchScoringState(
+export async function saveMatchScoringState(
   id: string,
   state: ScoringState
-): MatchRecord | null {
-  const db = getDb();
+): Promise<MatchRecord | null> {
+  const db = await getDriver();
   const now = new Date().toISOString();
-  db.prepare(
+  await db.run(
     `
     UPDATE matches
     SET status = ?, score_a = ?, score_b = ?,
@@ -524,18 +640,19 @@ export function saveMatchScoringState(
         games_json = ?, history_json = ?,
         winner_side = ?, updated_at = ?
     WHERE id = ?
-  `
-  ).run(
-    state.status,
-    state.scoreA,
-    state.scoreB,
-    state.gamesWonA,
-    state.gamesWonB,
-    JSON.stringify(state.games),
-    JSON.stringify(state.history),
-    state.winnerSide,
-    now,
-    id
+  `,
+    [
+      state.status,
+      state.scoreA,
+      state.scoreB,
+      state.gamesWonA,
+      state.gamesWonB,
+      JSON.stringify(state.games),
+      JSON.stringify(state.history),
+      state.winnerSide,
+      now,
+      id,
+    ]
   );
   return getMatchById(id);
 }

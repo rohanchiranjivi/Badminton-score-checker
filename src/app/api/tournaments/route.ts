@@ -1,9 +1,10 @@
 import { NextResponse } from 'next/server';
+import { metric } from '@vercel/functions';
 import { isAdminAuthenticated } from '@/lib/auth';
 import { createTournament, getTournamentOverview } from '@/lib/db';
 
 export async function GET() {
-  return NextResponse.json(getTournamentOverview());
+  return NextResponse.json(await getTournamentOverview());
 }
 
 export async function POST(req: Request) {
@@ -19,6 +20,7 @@ export async function POST(req: Request) {
     );
   }
 
-  const tournament = createTournament(body.name, body.venue ?? '');
+  const tournament = await createTournament(body.name, body.venue ?? '');
+  metric('tournaments.created', 1, { outcome: 'success' });
   return NextResponse.json({ tournament }, { status: 201 });
 }

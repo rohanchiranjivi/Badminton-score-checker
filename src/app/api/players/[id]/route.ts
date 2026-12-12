@@ -19,7 +19,7 @@ export async function PATCH(
     );
   }
 
-  updatePlayer(id, body.name, body.club ?? '');
+  await updatePlayer(id, body.name, body.club ?? '');
   return NextResponse.json({ ok: true });
 }
 
@@ -32,6 +32,6 @@ export async function DELETE(
   }
 
   const { id } = await context.params;
-  deletePlayer(id);
+  await deletePlayer(id);
   return NextResponse.json({ deleted: true });
 }

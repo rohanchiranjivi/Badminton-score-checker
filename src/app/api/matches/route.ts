@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { metric } from '@vercel/functions';
 import { isAdminAuthenticated } from '@/lib/auth';
 import { createMatch, getTournamentOverview } from '@/lib/db';
 import { isValidCourt } from '@/lib/scoring';
@@ -6,7 +7,7 @@ import { isValidCourt } from '@/lib/scoring';
 export async function GET() {
   const [isAdmin, data] = await Promise.all([
     isAdminAuthenticated(),
-    Promise.resolve(getTournamentOverview()),
+    getTournamentOverview(),
   ]);
   return NextResponse.json({
     tournament: data.tournament,
@@ -77,7 +78,7 @@ export async function POST(req: Request) {
   }
 
   const tournamentId =
-    body.tournamentId ?? getTournamentOverview().tournament?.id;
+    body.tournamentId ?? (await getTournamentOverview()).tournament?.id;
   if (!tournamentId) {
     return NextResponse.json(
       { error: 'Create a tournament first.' },
@@ -85,7 +86,7 @@ export async function POST(req: Request) {
     );
   }
 
-  const id = createMatch({
+  const id = await createMatch({
     tournamentId,
     playerAId: body.playerAId,
     playerBId: body.playerBId,
@@ -93,5 +94,6 @@ export async function POST(req: Request) {
     court,
   });
 
+  metric('matches.created', 1, { outcome: 'success' });
   return NextResponse.json({ id }, { status: 201 });
 }

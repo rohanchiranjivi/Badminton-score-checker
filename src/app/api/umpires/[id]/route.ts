@@ -20,7 +20,7 @@ export async function PATCH(
   }
 
   try {
-    const updated = updateUmpire(id, body.name, body.accessCode);
+    const updated = await updateUmpire(id, body.name, body.accessCode);
     if (!updated) {
       return NextResponse.json({ error: 'Umpire not found.' }, { status: 404 });
     }
@@ -42,6 +42,6 @@ export async function DELETE(
   }
 
   const { id } = await context.params;
-  deleteUmpire(id);
+  await deleteUmpire(id);
   return NextResponse.json({ deleted: true });
 }

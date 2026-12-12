@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { metric } from '@vercel/functions';
 import { canScoreMatch } from '@/lib/auth';
 import { getMatchById, saveMatchScoringState } from '@/lib/db';
 import {
@@ -20,9 +21,11 @@ export async function POST(
     );
   }
 
+  const startedAt = performance.now();
   const { id } = await context.params;
-  const match = getMatchById(id);
+  const match = await getMatchById(id);
   if (!match) {
+    metric('match.score_action', 1, { outcome: 'not_found' });
     return NextResponse.json({ error: 'Match not found.' }, { status: 404 });
   }
 
@@ -60,6 +63,10 @@ export async function POST(
       return NextResponse.json({ error: 'Invalid scoring action.' }, { status: 400 });
   }
 
-  const updated = saveMatchScoringState(id, next);
+  const updated = await saveMatchScoringState(id, next);
+  metric('match.score_action', 1, { action: body.action, outcome: 'success' });
+  metric('match.score_duration_ms', performance.now() - startedAt, {
+    outcome: 'success',
+  });
   return NextResponse.json({ match: updated });
 }
